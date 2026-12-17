@@ -65,13 +65,10 @@ impl ModelSpec {
 }
 
 fn scaled_cost(tokens: u64, rate: u64) -> Result<u64, RunError> {
-    tokens
-        .checked_mul(rate)
-        .ok_or(RunError::ArithmeticOverflow)?
-        .checked_add(999)
-        .ok_or(RunError::ArithmeticOverflow)?
-        .checked_div(1000)
-        .ok_or(RunError::ArithmeticOverflow)
+    let product = u128::from(tokens) * u128::from(rate);
+    let whole = product / 1000;
+    let rounded = whole + u128::from(product % 1000 != 0);
+    u64::try_from(rounded).map_err(|_| RunError::ArithmeticOverflow)
 }
 
 /// A model registry keyed by stable model identifier.
@@ -437,6 +434,7 @@ pub struct Run {
     certain_successes: u8,
     usage: RunUsage,
     state: RunState,
+    blocked_violation: Option<BudgetViolation>,
 }
 
 impl Run {
@@ -455,6 +453,7 @@ impl Run {
             certain_successes: 0,
             usage: RunUsage::default(),
             state: RunState::Ready,
+            blocked_violation: None,
         })
     }
 
@@ -486,7 +485,13 @@ impl Run {
             return Err(RunError::StepInProgress);
         }
         if self.state == RunState::BudgetBlocked {
-            return Err(RunError::BudgetBlocked(BudgetViolation::Steps));
+            return Err(RunError::BudgetBlocked(
+                self.blocked_violation
+                    .expect("blocked runs retain their budget violation"),
+            ));
+        }
+        if self.usage.steps >= self.budget.max_steps {
+            return self.block(BudgetViolation::Steps);
         }
 
         let model_id = self.current_model_id().to_owned();
@@ -509,15 +514,12 @@ impl Run {
             Some(BudgetViolation::Cost)
         } else if next_latency > self.budget.max_latency_ms {
             Some(BudgetViolation::Latency)
-        } else if self.usage.steps >= self.budget.max_steps {
-            Some(BudgetViolation::Steps)
         } else {
             None
         };
 
         if let Some(violation) = violation {
-            self.state = RunState::BudgetBlocked;
-            return Err(RunError::BudgetBlocked(violation));
+            return self.block(violation);
         }
 
         self.usage = RunUsage {
@@ -531,6 +533,12 @@ impl Run {
             model_id,
             estimate,
         })
+    }
+
+    fn block<T>(&mut self, violation: BudgetViolation) -> Result<T, RunError> {
+        self.blocked_violation = Some(violation);
+        self.state = RunState::BudgetBlocked;
+        Err(RunError::BudgetBlocked(violation))
     }
 
     /// Records an explicit outcome and selects the model for the next step.
@@ -807,6 +815,46 @@ mod tests {
         assert_eq!(error, RunError::BudgetBlocked(BudgetViolation::Cost));
         assert_eq!(run.usage(), RunUsage::default());
         assert_eq!(run.state(), RunState::BudgetBlocked);
+        assert_eq!(
+            run.next_step(1_000, 1_000),
+            Err(RunError::BudgetBlocked(BudgetViolation::Cost))
+        );
+    }
+
+    #[test]
+    fn cost_rounding_does_not_overflow_when_the_rounded_result_fits() {
+        let model = ModelSpec::new("model", 0, 1, 0, 1);
+        assert_eq!(
+            model.estimate(u64::MAX, 0).unwrap().cost_microdollars,
+            18_446_744_073_709_552
+        );
+    }
+
+    #[test]
+    fn exhausted_step_budget_does_not_evaluate_an_unneeded_estimate() {
+        let model = ModelSpec::new("model", 0, u64::MAX, u64::MAX, 1);
+        let mut catalog = ModelCatalog::new();
+        catalog.insert(model).unwrap();
+        let mut run = Run::new(
+            catalog,
+            RunBudget {
+                max_cost_microdollars: u64::MAX,
+                max_latency_ms: u64::MAX,
+                max_steps: 0,
+            },
+            SwitchPolicy {
+                route: vec!["model".into()],
+                uncertainty_threshold_bps: 1,
+                retry_threshold: 1,
+                certain_successes_to_downgrade: 1,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            run.next_step(u64::MAX, u64::MAX),
+            Err(RunError::BudgetBlocked(BudgetViolation::Steps))
+        );
     }
 
     #[test]
