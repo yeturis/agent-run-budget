@@ -166,6 +166,96 @@ impl SwitchPolicy {
     }
 }
 
+/// A labeled uncertainty measurement used to select a routing threshold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CalibrationObservation {
+    /// Measured uncertainty in basis points.
+    pub uncertainty_bps: u16,
+    /// Whether the model result met the reference quality label.
+    pub succeeded: bool,
+}
+
+/// Evidence for an uncertainty threshold selected from labeled observations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CalibrationReport {
+    /// Selected threshold. Values at or above it are routed as uncertain.
+    pub uncertainty_threshold_bps: u16,
+    /// Requested minimum empirical success rate below the threshold.
+    pub target_success_bps: u16,
+    /// Number of observations below the selected threshold.
+    pub denominator: usize,
+    /// Successful observations below the selected threshold.
+    pub successes: usize,
+    /// Empirical success rate below the threshold, in basis points.
+    pub measured_success_bps: u16,
+}
+
+/// Selects the largest threshold whose below-threshold success rate meets a target.
+///
+/// The result is empirical: it neither estimates confidence intervals nor
+/// guarantees quality on data outside the supplied observations.
+pub fn calibrate_uncertainty_threshold(
+    observations: &[CalibrationObservation],
+    target_success_bps: u16,
+) -> Result<CalibrationReport, RunError> {
+    if observations.is_empty() {
+        return Err(RunError::EmptyCalibration);
+    }
+    if target_success_bps > 10_000
+        || observations
+            .iter()
+            .any(|observation| observation.uncertainty_bps > 10_000)
+    {
+        return Err(RunError::InvalidUncertainty);
+    }
+
+    let mut candidates = observations
+        .iter()
+        .map(|observation| observation.uncertainty_bps)
+        .collect::<Vec<_>>();
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates.push(10_000);
+    candidates.sort_unstable();
+    candidates.dedup();
+
+    candidates
+        .into_iter()
+        .filter_map(|threshold| {
+            let (successes, denominator) = observations
+                .iter()
+                .filter(|observation| observation.uncertainty_bps < threshold)
+                .fold(
+                    (0_usize, 0_usize),
+                    |(successes, denominator), observation| {
+                        (
+                            successes + usize::from(observation.succeeded),
+                            denominator + 1,
+                        )
+                    },
+                );
+            if denominator == 0 {
+                return None;
+            }
+            let measured_success_bps = ratio_bps(successes, denominator)?;
+            (measured_success_bps >= target_success_bps).then_some(CalibrationReport {
+                uncertainty_threshold_bps: threshold,
+                target_success_bps,
+                denominator,
+                successes,
+                measured_success_bps,
+            })
+        })
+        .next_back()
+        .ok_or(RunError::UnmetCalibrationTarget)
+}
+
+fn ratio_bps(numerator: usize, denominator: usize) -> Option<u16> {
+    let value =
+        u128::try_from(numerator).ok()?.checked_mul(10_000)? / u128::try_from(denominator).ok()?;
+    u16::try_from(value).ok()
+}
+
 /// The explicit signal reported after a completed step.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StepOutcome {
@@ -272,6 +362,12 @@ pub enum RunError {
     InvalidRoute,
     /// Uncertainty is outside the supported basis-point range.
     InvalidUncertainty,
+    /// Calibration has no observations.
+    EmptyCalibration,
+    /// No nonempty below-threshold group met the requested success rate.
+    UnmetCalibrationTarget,
+    /// A benchmark policy selected a model with no labeled fixture outcome.
+    InvalidBenchmarkModel(String),
     /// A numeric estimate overflowed.
     ArithmeticOverflow,
     /// The previous authorization has not received an outcome.
@@ -290,6 +386,16 @@ impl fmt::Display for RunError {
             Self::UnknownModel(id) => write!(formatter, "unknown model in route: {id}"),
             Self::InvalidRoute => formatter.write_str("route ranks must strictly increase"),
             Self::InvalidUncertainty => formatter.write_str("uncertainty must be 0..=10000 bps"),
+            Self::EmptyCalibration => formatter.write_str("calibration cannot be empty"),
+            Self::UnmetCalibrationTarget => {
+                formatter.write_str("calibration target is not met by any nonempty threshold group")
+            }
+            Self::InvalidBenchmarkModel(id) => {
+                write!(
+                    formatter,
+                    "benchmark has no labeled outcome for model: {id}"
+                )
+            }
             Self::ArithmeticOverflow => formatter.write_str("resource estimate overflowed"),
             Self::StepInProgress => formatter.write_str("a step is already in progress"),
             Self::NoStepInProgress => formatter.write_str("no step is in progress"),
@@ -469,6 +575,145 @@ impl Run {
     }
 }
 
+/// The labeled outcome expected from one synthetic model for a benchmark step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LabeledOutcome {
+    /// Whether this model result meets the step's quality label.
+    pub succeeded: bool,
+    /// Measured uncertainty in basis points.
+    pub uncertainty_bps: u16,
+}
+
+impl From<LabeledOutcome> for StepOutcome {
+    fn from(value: LabeledOutcome) -> Self {
+        StepOutcome {
+            succeeded: value.succeeded,
+            uncertainty_bps: Some(value.uncertainty_bps),
+            retry_count: 0,
+        }
+    }
+}
+
+/// One labeled step in a reproducible local routing benchmark.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BenchmarkStep {
+    /// Stable label printed in diagnostics.
+    pub label: String,
+    /// Estimated input tokens for this step.
+    pub input_tokens: u64,
+    /// Estimated output tokens for this step.
+    pub output_tokens: u64,
+    /// Fixed synthetic outcome if the compact model is selected.
+    pub compact: LabeledOutcome,
+    /// Fixed synthetic outcome if the balanced model is selected.
+    pub balanced: LabeledOutcome,
+    /// Fixed synthetic outcome if the deep model is selected.
+    pub deep: LabeledOutcome,
+}
+
+impl BenchmarkStep {
+    /// Returns the fixture outcome for a model in the synthetic catalog.
+    #[must_use]
+    pub fn outcome_for(&self, model_id: &str) -> Option<StepOutcome> {
+        match model_id {
+            "compact" => Some(self.compact.into()),
+            "balanced" => Some(self.balanced.into()),
+            "deep" => Some(self.deep.into()),
+            _ => None,
+        }
+    }
+}
+
+/// Aggregate metrics from one benchmark route.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BenchmarkMetrics {
+    /// Number of labeled steps supplied to the route.
+    pub scheduled_steps: usize,
+    /// Number of steps admitted and evaluated.
+    pub attempted_steps: usize,
+    /// Successful evaluations in `attempted_steps`.
+    pub successful_steps: usize,
+    /// Admitted estimated cost in millionths of a dollar.
+    pub cost_microdollars: u64,
+    /// Admitted estimated latency in milliseconds.
+    pub latency_ms: u64,
+}
+
+impl BenchmarkMetrics {
+    /// Returns quality as successes / attempted steps in basis points.
+    ///
+    /// Zero is returned when the route admitted no steps. Callers should inspect
+    /// [`Self::attempted_steps`] as the denominator rather than treating zero as
+    /// a measured quality rate.
+    #[must_use]
+    pub fn success_rate_bps(&self) -> u16 {
+        ratio_bps(self.successful_steps, self.attempted_steps).unwrap_or(0)
+    }
+}
+
+/// Baseline and routed results for the same labeled steps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BenchmarkReport {
+    /// Fixed deep-model route.
+    pub baseline: BenchmarkMetrics,
+    /// Step-level switching route.
+    pub router: BenchmarkMetrics,
+}
+
+/// Runs an offline benchmark using caller-supplied labels and no model calls.
+pub fn benchmark_steps(
+    catalog: ModelCatalog,
+    budget: RunBudget,
+    router_policy: SwitchPolicy,
+    steps: &[BenchmarkStep],
+) -> Result<BenchmarkReport, RunError> {
+    let baseline_policy = SwitchPolicy {
+        route: vec!["deep".to_owned()],
+        uncertainty_threshold_bps: 10_000,
+        retry_threshold: u16::MAX,
+        certain_successes_to_downgrade: 1,
+    };
+    let baseline = benchmark_route(catalog.clone(), budget, baseline_policy, steps)?;
+    let router = benchmark_route(catalog, budget, router_policy, steps)?;
+    Ok(BenchmarkReport { baseline, router })
+}
+
+fn benchmark_route(
+    catalog: ModelCatalog,
+    budget: RunBudget,
+    policy: SwitchPolicy,
+    steps: &[BenchmarkStep],
+) -> Result<BenchmarkMetrics, RunError> {
+    let mut run = Run::new(catalog, budget, policy)?;
+    let mut attempted_steps = 0;
+    let mut successful_steps = 0;
+
+    for step in steps {
+        let authorization = match run.next_step(step.input_tokens, step.output_tokens) {
+            Ok(authorization) => authorization,
+            Err(RunError::BudgetBlocked(_)) => break,
+            Err(error) => return Err(error),
+        };
+        let outcome =
+            step.outcome_for(&authorization.model_id)
+                .ok_or(RunError::InvalidBenchmarkModel(
+                    authorization.model_id.clone(),
+                ))?;
+        attempted_steps += 1;
+        successful_steps += usize::from(outcome.succeeded);
+        run.complete_step(outcome)?;
+    }
+
+    let usage = run.usage();
+    Ok(BenchmarkMetrics {
+        scheduled_steps: steps.len(),
+        attempted_steps,
+        successful_steps,
+        cost_microdollars: usage.cost_microdollars,
+        latency_ms: usage.latency_ms,
+    })
+}
+
 fn validate_policy(catalog: &ModelCatalog, policy: &SwitchPolicy) -> Result<(), RunError> {
     if policy.route.is_empty() {
         return Err(RunError::EmptyRoute);
@@ -578,5 +823,115 @@ mod tests {
             Err(RunError::InvalidUncertainty)
         );
         assert_eq!(run.state(), RunState::StepInProgress);
+    }
+
+    #[test]
+    fn calibration_uses_labeled_success_denominator() {
+        let observations = [
+            CalibrationObservation {
+                uncertainty_bps: 1_000,
+                succeeded: true,
+            },
+            CalibrationObservation {
+                uncertainty_bps: 2_000,
+                succeeded: true,
+            },
+            CalibrationObservation {
+                uncertainty_bps: 7_000,
+                succeeded: false,
+            },
+            CalibrationObservation {
+                uncertainty_bps: 9_000,
+                succeeded: false,
+            },
+        ];
+
+        assert_eq!(
+            calibrate_uncertainty_threshold(&observations, 8_000).unwrap(),
+            CalibrationReport {
+                uncertainty_threshold_bps: 7_000,
+                target_success_bps: 8_000,
+                denominator: 2,
+                successes: 2,
+                measured_success_bps: 10_000,
+            }
+        );
+    }
+
+    #[test]
+    fn calibration_rejects_invalid_or_unmet_input() {
+        assert_eq!(
+            calibrate_uncertainty_threshold(&[], 8_000),
+            Err(RunError::EmptyCalibration)
+        );
+        assert_eq!(
+            calibrate_uncertainty_threshold(
+                &[CalibrationObservation {
+                    uncertainty_bps: 1,
+                    succeeded: false,
+                }],
+                10_001,
+            ),
+            Err(RunError::InvalidUncertainty)
+        );
+        assert_eq!(
+            calibrate_uncertainty_threshold(
+                &[CalibrationObservation {
+                    uncertainty_bps: 1,
+                    succeeded: false,
+                }],
+                10_000,
+            ),
+            Err(RunError::UnmetCalibrationTarget)
+        );
+    }
+
+    #[test]
+    fn policy_rejects_uncertainty_threshold_outside_basis_point_range() {
+        let mut policy = SwitchPolicy::synthetic();
+        policy.uncertainty_threshold_bps = 10_001;
+        assert_eq!(
+            Run::new(ModelCatalog::synthetic(), budget(), policy),
+            Err(RunError::InvalidUncertainty)
+        );
+    }
+
+    #[test]
+    fn benchmark_reports_attempted_success_denominator() {
+        let step = BenchmarkStep {
+            label: "labeled".to_owned(),
+            input_tokens: 1_000,
+            output_tokens: 300,
+            compact: LabeledOutcome {
+                succeeded: true,
+                uncertainty_bps: 1_000,
+            },
+            balanced: LabeledOutcome {
+                succeeded: true,
+                uncertainty_bps: 1_000,
+            },
+            deep: LabeledOutcome {
+                succeeded: false,
+                uncertainty_bps: 1_000,
+            },
+        };
+        let report = benchmark_steps(
+            ModelCatalog::synthetic(),
+            RunBudget {
+                max_cost_microdollars: 1_000_000,
+                max_latency_ms: 10_000,
+                max_steps: 1,
+            },
+            SwitchPolicy::synthetic(),
+            &[step],
+        )
+        .unwrap();
+
+        assert_eq!(report.baseline.attempted_steps, 1);
+        assert_eq!(report.baseline.successful_steps, 0);
+        assert_eq!(report.baseline.success_rate_bps(), 0);
+        assert_eq!(report.router.attempted_steps, 1);
+        assert_eq!(report.router.successful_steps, 1);
+        assert_eq!(report.router.success_rate_bps(), 10_000);
     }
 }

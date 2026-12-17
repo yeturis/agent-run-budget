@@ -1,0 +1,9 @@
+uncertainty_bps,succeeded
+1000,true
+2500,true
+4000,true
+5500,true
+6500,true
+7000,false
+8500,false
+10000,false
