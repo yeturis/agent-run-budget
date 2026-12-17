@@ -1,0 +1,15 @@
+[package]
+name = "run-budget"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Offline, deterministic step-level model routing with hard run budgets"
+license = "MIT"
+keywords = ["agents", "budget", "routing", "sdk"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+
+[[bin]]
+name = "run-budget"
+path = "src/main.rs"
